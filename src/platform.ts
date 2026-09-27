@@ -7,6 +7,11 @@ import { Component, SmartThingsClient } from '@smartthings/core-sdk';
 import { Authenticator} from '@smartthings/core-sdk';
 import { Device } from '@smartthings/core-sdk/dist/endpoint/devices';
 
+// Right after a power cut the Pi can boot before the router has internet, so the
+// first SmartThings call fails. Retry with backoff instead of giving up for good.
+const DISCOVERY_RETRY_MIN_MS = 30_000;
+const DISCOVERY_RETRY_MAX_MS = 10 * 60_000;
+
 export class HomebridgePlatform implements DynamicPlatformPlugin {
   public readonly Service: typeof Service = this.api.hap.Service;
   public readonly Characteristic: typeof Characteristic = this.api.hap.Characteristic;
@@ -36,21 +41,26 @@ export class HomebridgePlatform implements DynamicPlatformPlugin {
     this.accessories.push(accessory);
   }
 
-  async discoverDevices() {
-    const authenticator: Authenticator = await this.authService.getAuthenticator();
-
-    const client: SmartThingsClient = new SmartThingsClient(authenticator);
-
-    let devices: Device[] = [];
+  async discoverDevices(attempt = 0): Promise<void> {
+    let client: SmartThingsClient;
+    let devices: Device[];
 
     try {
+      const authenticator: Authenticator = await this.authService.getAuthenticator();
+      client = new SmartThingsClient(authenticator);
       devices = await client.devices.list();
     } catch (error) {
-      let errorMessage = 'Problem with retrieving devices. ';
-      if (error instanceof Error) {
-        errorMessage = `${errorMessage} ${error.message}`;
-      }
-      this.log.error(errorMessage);
+      const delay = Math.min(DISCOVERY_RETRY_MIN_MS * 2 ** attempt, DISCOVERY_RETRY_MAX_MS);
+      const reason = error instanceof Error ? error.message : String(error);
+      this.log.error(`Problem with retrieving devices, retrying in ${delay / 1000}s. ${reason}`);
+      setTimeout(() => {
+        this.discoverDevices(attempt + 1);
+      }, delay);
+      return;
+    }
+
+    if (attempt > 0) {
+      this.log.info(`Retrieved devices after ${attempt} failed attempt(s).`);
     }
 
     for (const device of devices) {
@@ -68,13 +78,13 @@ export class HomebridgePlatform implements DynamicPlatformPlugin {
         continue;
       }
 
-      // Acessorio principal do AC (thermostat + switches + ventoinha)
+      // Main AC accessory (thermostat + switches + fan)
       const mainAccessory = this.getOrCreateAccessory(device, device.deviceId, label);
       new AirConditionerPlatformAccessory(this, mainAccessory, capabilities, client);
 
-      // A auto-limpeza fica so com o switch da definicao (no acessorio do AC). Remover o
-      // acessorio de progresso separado, caso tenha ficado em cache de versoes anteriores
-      // (o sensor de humidade poluia a humidade da sala no Apple Home).
+      // Auto-clean only keeps its setting switch (on the AC accessory). Remove the separate
+      // progress accessory if an older version left it in the cache (its humidity sensor
+      // polluted the room humidity in Apple Home).
       const autoCleanUuid = this.api.hap.uuid.generate(`${device.deviceId}-autoclean`);
       const staleAutoClean = this.accessories.find(a => a.UUID === autoCleanUuid);
       if (staleAutoClean) {

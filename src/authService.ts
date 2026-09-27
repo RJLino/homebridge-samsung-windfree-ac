@@ -62,8 +62,11 @@ export class AuthService implements RefreshTokenStore {
   }
 
   async getRefreshData(): Promise<RefreshData> {
+    // Refresh tokens rotate on every use and putAuthData() persists the new one to config.json.
+    // A child bridge restarted on its own gets its config from the parent process, which may
+    // still hold an older, already-spent token, so the file on disk is the source of truth.
     const refreshData = {
-      refreshToken: this.authData?.refreshToken ?? this.config.refreshToken,
+      refreshToken: this.authData?.refreshToken ?? this.getPlatformConfig()?.refreshToken ?? this.config.refreshToken,
       clientId: this.config.clientId,
       clientSecret: this.config.clientSecret,
     };
