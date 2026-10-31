@@ -23,6 +23,7 @@ enum TemperatureUnit {
 
 enum AirConditionerOptionalMode {
   WindFree = 'windFree',
+  Quiet = 'quiet',
   Off = 'off'
 }
 
@@ -127,6 +128,7 @@ export class AirConditionerPlatformAccessory {
       .onGet(this.handleCurrentRelativeHumidityGet.bind(this));
 
     this.setupWindFreeSwitch();
+    this.setupQuietSwitch();
     this.setupDisplaySwitch();
     this.setupFanService();
     this.setupSwingDirectionSwitches();
@@ -154,6 +156,22 @@ export class AirConditionerPlatformAccessory {
         .onSet(this.handleWindFreeSwitchSet.bind(this));
     } else {
       this.removeServiceByName('WindFree');
+    }
+  }
+
+  private setupQuietSwitch(): void {
+    if (this.platform.config.OptionalQuietSwitch) {
+      const quietSwitchService =
+      this.accessory.getService('Quiet') ||
+      this.accessory.addService(this.platform.Service.Switch, 'Quiet', `quiet-${this.deviceId}`);
+
+      this.nameService(quietSwitchService, 'Quiet');
+
+      quietSwitchService.getCharacteristic(this.platform.Characteristic.On)
+        .onGet(this.handleQuietSwitchGet.bind(this))
+        .onSet(this.handleQuietSwitchSet.bind(this));
+    } else {
+      this.removeServiceByName('Quiet');
     }
   }
 
@@ -312,6 +330,23 @@ export class AirConditionerPlatformAccessory {
       command: 'setAcOptionalMode',
       arguments: value ? [AirConditionerOptionalMode.WindFree] : [AirConditionerOptionalMode.Off],
     }, 'WindFreeSwitch');
+  }
+
+  // ─── Quiet ───────────────────────────────────────────────────────────────────
+  // Another optional mode: turning Quiet on replaces WindFree, and either switch off clears both.
+
+  private async handleQuietSwitchGet(): Promise<CharacteristicValue> {
+    const deviceStatus = await this.getDeviceStatus();
+    return deviceStatus['custom.airConditionerOptionalMode']?.acOptionalMode?.value === AirConditionerOptionalMode.Quiet;
+  }
+
+  private async handleQuietSwitchSet(value: CharacteristicValue) {
+    this.platform.log.debug('Triggered SET QuietSwitch:', value);
+    await this.runCommand({
+      capability: 'custom.airConditionerOptionalMode',
+      command: 'setAcOptionalMode',
+      arguments: value ? [AirConditionerOptionalMode.Quiet] : [AirConditionerOptionalMode.Off],
+    }, 'QuietSwitch');
   }
 
   // ─── Display (otimista) ────────────────────────────────────────────────────────

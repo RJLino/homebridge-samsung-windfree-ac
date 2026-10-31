@@ -103,6 +103,7 @@ Beyond the thermostat (power, mode, target/current temperature), the plugin can 
 | Swing direction | Extra switches: `Swing Vertical`, `Swing Horizontal` | `OptionalSwingDirectionSwitches` | `true` |
 | Auto-cleaning | `Auto Clean` switch (enables/disables the auto-clean setting) | `OptionalAutoCleanSwitch` | `true` |
 | WindFree | `WindFree` switch | `OptionalWindFreeSwitch` | `false` |
+| Quiet | `Quiet` switch | `OptionalQuietSwitch` | `false` |
 | Display light | `Display` switch | `OptionalDisplaySwitch` | `false` |
 
 ### Notes
