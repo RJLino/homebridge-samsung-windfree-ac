@@ -7,6 +7,8 @@ export interface AcBackend {
   getStatus(): Promise<ComponentStatus>;
   // Rejects unless the AC accepted the commands.
   execute(commands: Command[]): Promise<void>;
+  // Resolves once the commands already under way are done.
+  settled?(): Promise<void>;
   // Called when the state, or the link to the AC, changes without HomeKit asking.
   onChange?(listener: () => void): void;
 }

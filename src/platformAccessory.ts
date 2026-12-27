@@ -319,6 +319,8 @@ export class AirConditionerPlatformAccessory {
   private async handleWindFreeSwitchSet(value: CharacteristicValue) {
     this.platform.log.debug('Triggered SET WindFreeSwitch:', value);
 
+    // A scene sets the mode and WindFree together: judge WindFree by the new mode.
+    await this.backend.settled?.();
     const deviceStatus = await this.getDeviceStatus();
     const airConditionerMode = deviceStatus.airConditionerMode.airConditionerMode.value as AirConditionerMode;
 

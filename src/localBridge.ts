@@ -27,7 +27,14 @@ const SCRIPT = path.join(__dirname, '..', 'local', 'ac_bridge.py');
 const RESTART_MIN_MS = 5_000;
 const RESTART_MAX_MS = 5 * 60_000;
 // HomeKit gives up on a write after about 10 s.
-const WRITE_TIMEOUT_MS = 9_000;
+const WRITE_TIMEOUT_MS = 9_500;
+
+class WriteError extends Error {
+  // refused: the AC answered, and said no.
+  constructor(message: string, public readonly refused = false) {
+    super(message);
+  }
+}
 
 // Runs the Python process that holds the LAN connections and routes its messages.
 export class LocalBridge {
@@ -36,7 +43,7 @@ export class LocalBridge {
   private restartDelay = RESTART_MIN_MS;
   private seq = 0;
   private readonly backends = new Map<string, LocalBackend>();
-  private readonly pending = new Map<number, (error?: string) => void>();
+  private readonly pending = new Map<number, (error?: WriteError) => void>();
 
   constructor(
     private readonly options: LocalBridgeOptions,
@@ -61,7 +68,7 @@ export class LocalBridge {
     const startedAt = Date.now();
 
     readline.createInterface({ input: child.stdout }).on('line', line => this.onMessage(line));
-    readline.createInterface({ input: child.stderr }).on('line', line => this.log.debug('[local bridge]', line));
+    readline.createInterface({ input: child.stderr }).on('line', line => this.log.info('[local bridge]', line));
     // Writing to a process that just died must not take Homebridge down; "close" handles it.
     child.stdin.on('error', error => this.log.debug('[local bridge] stdin:', error.message));
 
@@ -71,7 +78,7 @@ export class LocalBridge {
     });
     child.on('close', code => {
       this.child = null;
-      this.pending.forEach(settle => settle('the local bridge stopped'));
+      this.pending.forEach(settle => settle(new WriteError('the local bridge stopped')));
       this.backends.forEach(backend => backend.setOnline(false, 'the local bridge stopped'));
       if (this.stopped) {
         return;
@@ -101,15 +108,15 @@ export class LocalBridge {
   write(id: string, { href, body }: LocalWrite): Promise<void> {
     return new Promise((resolve, reject) => {
       if (!this.child) {
-        reject(new Error('the local bridge is not running'));
+        reject(new WriteError('the local bridge is not running'));
         return;
       }
       const seq = ++this.seq;
-      const timer = setTimeout(() => settle('no answer from the AC'), WRITE_TIMEOUT_MS);
-      const settle = (error?: string) => {
+      const timer = setTimeout(() => settle(new WriteError('no answer from the AC')), WRITE_TIMEOUT_MS);
+      const settle = (error?: WriteError) => {
         clearTimeout(timer);
         this.pending.delete(seq);
-        error ? reject(new Error(error)) : resolve();
+        error ? reject(error) : resolve();
       };
       this.pending.set(seq, settle);
       this.send({ type: 'write', seq, id, href, body });
@@ -136,7 +143,7 @@ export class LocalBridge {
         this.backends.get(message.id)?.setOnline(message.online, message.reason);
         break;
       case 'result':
-        this.pending.get(message.seq)?.(message.ok ? undefined : message.error);
+        this.pending.get(message.seq)?.(message.ok ? undefined : new WriteError(message.error, message.refused));
         break;
     }
   }
@@ -146,6 +153,7 @@ export class LocalBackend implements AcBackend {
   private online: boolean | null = null;
   private readonly resources: Resources = new Map();
   private listener: (() => void) | null = null;
+  private queue: Promise<void> = Promise.resolve();
 
   constructor(
     private readonly bridge: LocalBridge,
@@ -184,18 +192,46 @@ export class LocalBackend implements AcBackend {
     return toStatus(this.resources);
   }
 
-  async execute(commands: Command[]): Promise<void> {
+  // HomeKit sends everything a scene changes at once; the AC gets it in that order, one by one.
+  execute(commands: Command[]): Promise<void> {
+    const run = this.queue.then(() => this.run(commands));
+    this.queue = run.catch(() => undefined);
+    return run;
+  }
+
+  settled(): Promise<void> {
+    return this.queue;
+  }
+
+  private async run(commands: Command[]): Promise<void> {
     if (!this.online) {
       throw this.noResponse();
     }
-    for (const command of commands) {
+    for (const command of this.expand(commands)) {
       try {
         await this.bridge.write(this.device.deviceId, toWrite(command));
       } catch (error) {
         this.log.error(`${this.device.name}: ${command.capability} failed. ${error instanceof Error ? error.message : error}`);
-        throw this.noResponse();
+        throw error instanceof WriteError && error.refused
+          ? new this.hap.HapStatusError(this.hap.HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE)
+          : this.noResponse();
       }
     }
+  }
+
+  // While WindFree is on the AC accepts a new temperature but keeps the old one, so lift the
+  // optional mode around the change.
+  private expand(commands: Command[]): Command[] {
+    const optionalMode = toStatus(this.resources)['custom.airConditionerOptionalMode'].acOptionalMode.value;
+    const setOptionalMode = (mode: unknown): Command => ({
+      capability: 'custom.airConditionerOptionalMode',
+      command: 'setAcOptionalMode',
+      arguments: [mode as string],
+    });
+    return commands.flatMap(command =>
+      command.capability === 'thermostatCoolingSetpoint' && optionalMode && optionalMode !== 'off'
+        ? [setOptionalMode('off'), command, setOptionalMode(optionalMode)]
+        : [command]);
   }
 
   private noResponse(): Error {

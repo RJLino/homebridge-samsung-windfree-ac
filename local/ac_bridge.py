@@ -34,6 +34,7 @@ HREFS = (
     "/humidity/vs/0",
     "/option/autoclean/vs/0",
 )
+OPTIONAL_MODE = "/mode/convenient/vs/0"
 OPTIONS = "x.com.samsung.da.options"
 
 DEFAULT_PORT = 49155
@@ -43,13 +44,19 @@ DEFAULT_PORT = 49155
 LOCAL_PORT_BASE = 61000
 
 CONNECT_TIMEOUT_S = 12.0
-REQUEST_TIMEOUT_S = 8.0
+# An AC in use sometimes goes silent on its session but answers a new one, so
+# give up on it early enough to reconnect and repeat a command within the 10 s
+# HomeKit waits.
+REQUEST_TIMEOUT_S = 4.0
+WRITE_DEADLINE_S = 9.0
+REFUSED_RETRY_S = 1.0
+RATE_LIMIT_RPS = 3.0
 # Changes arrive by OBSERVE. The slow one-resource-at-a-time poll proves the
 # link is alive and covers the pushes the AC skips while its cloud link is down.
 # Never poll /device/0: reading it in a loop has crashed the Wi-Fi of some ACs.
 POLL_INTERVAL_S = 10.0
 SETTLE_S = 2.0
-MAX_TIMEOUTS = 2
+RECONNECT_S = 0.5
 RETRY_MIN_S = 5.0
 RETRY_MAX_S = 60.0
 
@@ -82,10 +89,12 @@ class Ac(threading.Thread):
         self.device_id = device_id
         self.host = host
         self.auth = auth
-        self.online = False
+        self.online = None
+        self.serving = False
         self.cancel = ConnectCancellation()
         self.stopping = threading.Event()
         self.writes = queue.Queue()
+        self.unanswered = None
         self.state = {}
         self.state_lock = threading.Lock()
 
@@ -98,6 +107,7 @@ class Ac(threading.Thread):
         if not self.online:
             emit(type="result", seq=message["seq"], ok=False, error="offline")
             return
+        message["deadline"] = time.monotonic() + WRITE_DEADLINE_S
         self.writes.put(message)
 
     def apply(self, href, rep):
@@ -117,30 +127,35 @@ class Ac(threading.Thread):
             print(f"{self.host} {href}: unreadable notification: {error}", file=sys.stderr)
 
     def set_online(self, online, reason=""):
+        if online == self.online:
+            return
         self.online = online
         emit(type="link", id=self.device_id, online=online, reason=reason)
 
     def run(self):
         delay = RETRY_MIN_S
         while not self.stopping.is_set():
-            connected_at = None
+            self.serving = False
             try:
                 session = self.connect()
                 try:
-                    connected_at = time.monotonic()
                     self.serve(session)
                 finally:
-                    self.online = False
                     session.close()
             except Exception as error:
                 if self.stopping.is_set():
                     break
-                self.set_online(False, f"{type(error).__name__}: {error}")
-            self.fail_queued_writes()
-            if connected_at and time.monotonic() - connected_at > 60:
-                delay = RETRY_MIN_S
-            self.stopping.wait(delay)
-            delay = min(delay * 2, RETRY_MAX_S)
+                reason = f"{type(error).__name__}: {error}"
+                print(f"{self.host}: {reason}", file=sys.stderr, flush=True)
+                if self.serving:
+                    # Try once more before telling HomeKit that the AC is gone.
+                    delay = RETRY_MIN_S
+                    self.stopping.wait(RECONNECT_S)
+                    continue
+                self.set_online(False, reason)
+                self.fail_queued_writes()
+                self.stopping.wait(delay)
+                delay = min(delay * 2, RETRY_MAX_S)
         self.fail_queued_writes()
 
     def connect(self):
@@ -148,7 +163,7 @@ class Ac(threading.Thread):
         ports = list(getattr(found, "ports", None) or (found[0] if isinstance(found, tuple) else []))
         session = DtlsCoapSession(
             self.host, int(ports[0]) if ports else DEFAULT_PORT, auth=self.auth,
-            on_notification=self.on_notification,
+            on_notification=self.on_notification, rate_limit_rps=RATE_LIMIT_RPS,
             local_port=LOCAL_PORT_BASE + int(self.host.rsplit(".", 1)[1]))
         try:
             session.connect(timeout=CONNECT_TIMEOUT_S, cancel=self.cancel)
@@ -166,15 +181,19 @@ class Ac(threading.Thread):
         return False
 
     def serve(self, session):
+        if self.unanswered:
+            message, self.unanswered = self.unanswered, None
+            self.write(session, message)
         hrefs = [href for href in HREFS if self.read(session, href)]
         if "/power/vs/0" not in hrefs:
             raise RuntimeError("the AC did not report its power state")
         for href in hrefs:
             session.subscribe(segments(href))
+        self.serving = True
         self.set_online(True)
 
         turn = 0
-        timeouts = 0
+        written = set()
         refresh_at = None
         while not self.stopping.is_set():
             wait = POLL_INTERVAL_S if refresh_at is None else max(0.0, refresh_at - time.monotonic())
@@ -184,37 +203,53 @@ class Ac(threading.Thread):
                 message = None
             if self.stopping.is_set():
                 return
-            try:
-                if message is not None:
-                    self.write(session, message)
-                    # One command can change several resources, and not all at once.
-                    refresh_at = time.monotonic() + SETTLE_S
-                elif refresh_at is not None:
-                    refresh_at = None
-                    for href in hrefs:
-                        self.read(session, href)
-                else:
-                    self.read(session, hrefs[turn % len(hrefs)])
-                    turn += 1
-                timeouts = 0
-            except TimeoutError:
-                timeouts += 1
-                if timeouts >= MAX_TIMEOUTS:
-                    raise
+            if message is not None:
+                self.write(session, message)
+                # The AC pushes what a command changed elsewhere, but not always the resource
+                # written to, and it can quietly keep the old value.
+                written.update((message["href"], OPTIONAL_MODE))
+                refresh_at = time.monotonic() + SETTLE_S
+            elif refresh_at is not None:
+                refresh_at = None
+                for href in written.intersection(hrefs):
+                    self.read(session, href)
+                written.clear()
+            else:
+                self.read(session, hrefs[turn % len(hrefs)])
+                turn += 1
 
     def write(self, session, message):
         seq = message["seq"]
         href = message["href"]
+        if time.monotonic() > message["deadline"]:
+            # HomeKit has already told the user it failed; running it now would be a surprise.
+            emit(type="result", seq=seq, ok=False, error="no answer from the AC in time")
+            return
         try:
-            code, _ = session.post(segments(href), cbor2.dumps(message["body"]), timeout=REQUEST_TIMEOUT_S)
+            code = self.post(session, message)
+            if code >> 5 == 5:
+                # Busy, typically right after a mode change.
+                self.stopping.wait(REFUSED_RETRY_S)
+                code = self.post(session, message)
+            refused = code >> 5 != 2 and not self.already(session, href, message["body"])
         except Exception as error:
-            emit(type="result", seq=seq, ok=False, error=f"{type(error).__name__}: {error}")
+            # Every write sets an absolute value, so repeating it on a new session is safe.
+            if "retried" not in message:
+                message["retried"] = True
+                self.unanswered = message
+            else:
+                emit(type="result", seq=seq, ok=False, error=f"{type(error).__name__}: {error}")
             raise
-        if code >> 5 != 2 and not self.already(session, href, message["body"]):
-            emit(type="result", seq=seq, ok=False, error=f"refused with {code >> 5}.{code & 31:02d}")
+        if refused:
+            emit(type="result", seq=seq, ok=False, refused=True, error=f"refused with {code >> 5}.{code & 31:02d}")
             return
         self.apply(href, message["body"])
         emit(type="result", seq=seq, ok=True)
+
+    def post(self, session, message):
+        code, _ = session.post(
+            segments(message["href"]), cbor2.dumps(message["body"]), timeout=REQUEST_TIMEOUT_S)
+        return code
 
     def already(self, session, href, body):
         """These ACs refuse a write that changes nothing, such as the mode they are already in."""
@@ -224,6 +259,9 @@ class Ac(threading.Thread):
             return merge(state, body) == state
 
     def fail_queued_writes(self):
+        if self.unanswered:
+            emit(type="result", seq=self.unanswered["seq"], ok=False, error="no answer from the AC")
+            self.unanswered = None
         while True:
             try:
                 message = self.writes.get_nowait()
