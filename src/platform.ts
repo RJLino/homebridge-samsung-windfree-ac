@@ -3,6 +3,8 @@ import { API, DynamicPlatformPlugin, Logger, PlatformAccessory, PlatformConfig, 
 import { PLATFORM_NAME, PLUGIN_NAME } from './settings';
 import { AirConditionerPlatformAccessory } from './platformAccessory';
 import { AuthService } from './authService';
+import { SmartThingsBackend } from './acBackend';
+import { LocalBridge, LocalDevice } from './localBridge';
 import { Component, SmartThingsClient } from '@smartthings/core-sdk';
 import { Authenticator} from '@smartthings/core-sdk';
 import { Device } from '@smartthings/core-sdk/dist/endpoint/devices';
@@ -31,7 +33,11 @@ export class HomebridgePlatform implements DynamicPlatformPlugin {
 
     this.api.on('didFinishLaunching', () => {
       log.debug('Executed didFinishLaunching callback');
-      this.discoverDevices();
+      if (this.config.controlMethod === 'local') {
+        this.setupLocalDevices();
+      } else {
+        this.discoverDevices();
+      }
     });
   }
 
@@ -39,6 +45,21 @@ export class HomebridgePlatform implements DynamicPlatformPlugin {
     this.log.info('Loading accessory from cache:', accessory.displayName);
 
     this.accessories.push(accessory);
+  }
+
+  // Everything comes from the config, so the accessories exist before the bridge is published and
+  // whatever the network is doing. HomeKit forgets the room and automations of accessories that go missing.
+  private setupLocalDevices(): void {
+    const { localPython: python, localCertificate: certificate, localKey: key, localDevices } = this.config;
+    const bridge = new LocalBridge({ python, certificate, key }, this.log, this.api.hap);
+
+    for (const device of (localDevices ?? []) as LocalDevice[]) {
+      const accessory = this.getOrCreateAccessory({ deviceId: device.deviceId, label: device.name }, device.deviceId, device.name);
+      new AirConditionerPlatformAccessory(this, accessory, bridge.addDevice(device));
+    }
+
+    this.api.on('shutdown', () => bridge.stop());
+    bridge.start();
   }
 
   async discoverDevices(attempt = 0): Promise<void> {
@@ -80,7 +101,7 @@ export class HomebridgePlatform implements DynamicPlatformPlugin {
 
       // Main AC accessory (thermostat + switches + fan)
       const mainAccessory = this.getOrCreateAccessory(device, device.deviceId, label);
-      new AirConditionerPlatformAccessory(this, mainAccessory, capabilities, client);
+      new AirConditionerPlatformAccessory(this, mainAccessory, new SmartThingsBackend(client, device.deviceId, this.log));
 
       // Auto-clean only keeps its setting switch (on the AC accessory). Remove the separate
       // progress accessory if an older version left it in the cache (its humidity sensor
@@ -94,7 +115,7 @@ export class HomebridgePlatform implements DynamicPlatformPlugin {
     }
   }
 
-  private getOrCreateAccessory(device: Device, idSeed: string, displayName: string): PlatformAccessory {
+  private getOrCreateAccessory(device: Pick<Device, 'deviceId' | 'label'>, idSeed: string, displayName: string): PlatformAccessory {
     const uuid = this.api.hap.uuid.generate(idSeed);
     const existing = this.accessories.find(accessory => accessory.UUID === uuid);
 

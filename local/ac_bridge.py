@@ -1,0 +1,250 @@
+"""Owns the local (LAN) connections to the ACs on behalf of the Homebridge plugin.
+
+One JSON object per line. On stdin:
+    {"type": "config", "certificate": path, "key": path, "devices": [{"id", "host"}]}
+    {"type": "write", "seq": n, "id": id, "href": "/power/vs/0", "body": {...}}
+On stdout:
+    {"type": "state", "id", "href", "rep"}
+    {"type": "link", "id", "online", "reason"}
+    {"type": "result", "seq", "ok", "error"}
+
+An AC serves a single local client, so this process is the only one that may
+talk to them. It exits when stdin closes, which frees them if the plugin dies.
+"""
+import json
+import queue
+import signal
+import sys
+import threading
+import time
+
+import cbor2
+from smartthings_local.protocol.auth import CertificateAuth
+from smartthings_local.protocol.dtls_session import ConnectCancellation, DtlsCoapSession
+from smartthings_local.protocol.ocf_discovery import discover_ocf_secure_ports
+
+HREFS = (
+    "/power/vs/0",
+    "/mode/vs/0",
+    "/temperature/current/0",
+    "/temperature/desired/0",
+    "/mode/convenient/vs/0",
+    "/wind/strength/vs/0",
+    "/wind/direction/vs/0",
+    "/humidity/vs/0",
+    "/option/autoclean/vs/0",
+)
+OPTIONS = "x.com.samsung.da.options"
+
+DEFAULT_PORT = 49155
+# A fixed source port per AC: reconnecting from the same one makes the AC drop
+# the previous session instead of keeping a dead peer around. Above Linux's
+# ephemeral range, so nothing else is holding it.
+LOCAL_PORT_BASE = 61000
+
+CONNECT_TIMEOUT_S = 12.0
+REQUEST_TIMEOUT_S = 8.0
+# Changes arrive by OBSERVE. The slow one-resource-at-a-time poll proves the
+# link is alive and covers the pushes the AC skips while its cloud link is down.
+# Never poll /device/0: reading it in a loop has crashed the Wi-Fi of some ACs.
+POLL_INTERVAL_S = 10.0
+SETTLE_S = 2.0
+MAX_TIMEOUTS = 2
+RETRY_MIN_S = 5.0
+RETRY_MAX_S = 60.0
+
+_stdout_lock = threading.Lock()
+
+
+def emit(**message):
+    with _stdout_lock:
+        sys.stdout.write(json.dumps(message, default=repr) + "\n")
+        sys.stdout.flush()
+
+
+def segments(href):
+    return [part for part in href.split("/") if part]
+
+
+def merge(old, new):
+    """Notifications may carry only the changed keys, and only the changed option tokens."""
+    merged = {**old, **new}
+    if isinstance(old.get(OPTIONS), list) and isinstance(new.get(OPTIONS), list):
+        tokens = {str(token).split("_", 1)[0]: token for token in old[OPTIONS]}
+        tokens.update({str(token).split("_", 1)[0]: token for token in new[OPTIONS]})
+        merged[OPTIONS] = list(tokens.values())
+    return merged
+
+
+class Ac(threading.Thread):
+    def __init__(self, device_id, host, auth):
+        super().__init__(daemon=True, name=f"ac-{host}")
+        self.device_id = device_id
+        self.host = host
+        self.auth = auth
+        self.online = False
+        self.cancel = ConnectCancellation()
+        self.stopping = threading.Event()
+        self.writes = queue.Queue()
+        self.state = {}
+        self.state_lock = threading.Lock()
+
+    def stop(self):
+        self.stopping.set()
+        self.cancel.set()
+        self.writes.put(None)
+
+    def submit(self, message):
+        if not self.online:
+            emit(type="result", seq=message["seq"], ok=False, error="offline")
+            return
+        self.writes.put(message)
+
+    def apply(self, href, rep):
+        if not isinstance(rep, dict):
+            return
+        with self.state_lock:
+            merged = merge(self.state.get(href, {}), rep)
+            if merged == self.state.get(href):
+                return
+            self.state[href] = merged
+        emit(type="state", id=self.device_id, href=href, rep=merged)
+
+    def on_notification(self, href, payload):
+        try:
+            self.apply(href, cbor2.loads(payload))
+        except Exception as error:  # a bad notification must not kill the reader
+            print(f"{self.host} {href}: unreadable notification: {error}", file=sys.stderr)
+
+    def set_online(self, online, reason=""):
+        self.online = online
+        emit(type="link", id=self.device_id, online=online, reason=reason)
+
+    def run(self):
+        delay = RETRY_MIN_S
+        while not self.stopping.is_set():
+            connected_at = None
+            try:
+                session = self.connect()
+                try:
+                    connected_at = time.monotonic()
+                    self.serve(session)
+                finally:
+                    self.online = False
+                    session.close()
+            except Exception as error:
+                if self.stopping.is_set():
+                    break
+                self.set_online(False, f"{type(error).__name__}: {error}")
+            self.fail_queued_writes()
+            if connected_at and time.monotonic() - connected_at > 60:
+                delay = RETRY_MIN_S
+            self.stopping.wait(delay)
+            delay = min(delay * 2, RETRY_MAX_S)
+        self.fail_queued_writes()
+
+    def connect(self):
+        found = discover_ocf_secure_ports(self.host, timeout=4.0)
+        ports = list(getattr(found, "ports", None) or (found[0] if isinstance(found, tuple) else []))
+        session = DtlsCoapSession(
+            self.host, int(ports[0]) if ports else DEFAULT_PORT, auth=self.auth,
+            on_notification=self.on_notification,
+            local_port=LOCAL_PORT_BASE + int(self.host.rsplit(".", 1)[1]))
+        try:
+            session.connect(timeout=CONNECT_TIMEOUT_S, cancel=self.cancel)
+            session.start_reader()
+        except BaseException:
+            session.abort()
+            raise
+        return session
+
+    def read(self, session, href):
+        code, body = session.get(segments(href), timeout=REQUEST_TIMEOUT_S)
+        if code >> 5 == 2 and body:
+            self.apply(href, cbor2.loads(body))
+            return True
+        return False
+
+    def serve(self, session):
+        hrefs = [href for href in HREFS if self.read(session, href)]
+        if "/power/vs/0" not in hrefs:
+            raise RuntimeError("the AC did not report its power state")
+        for href in hrefs:
+            session.subscribe(segments(href))
+        self.set_online(True)
+
+        turn = 0
+        timeouts = 0
+        refresh_at = None
+        while not self.stopping.is_set():
+            wait = POLL_INTERVAL_S if refresh_at is None else max(0.0, refresh_at - time.monotonic())
+            try:
+                message = self.writes.get(timeout=wait)
+            except queue.Empty:
+                message = None
+            if self.stopping.is_set():
+                return
+            try:
+                if message is not None:
+                    self.write(session, message)
+                    # One command can change several resources, and not all at once.
+                    refresh_at = time.monotonic() + SETTLE_S
+                elif refresh_at is not None:
+                    refresh_at = None
+                    for href in hrefs:
+                        self.read(session, href)
+                else:
+                    self.read(session, hrefs[turn % len(hrefs)])
+                    turn += 1
+                timeouts = 0
+            except TimeoutError:
+                timeouts += 1
+                if timeouts >= MAX_TIMEOUTS:
+                    raise
+
+    def write(self, session, message):
+        seq = message["seq"]
+        href = message["href"]
+        try:
+            code, _ = session.post(segments(href), cbor2.dumps(message["body"]), timeout=REQUEST_TIMEOUT_S)
+        except Exception as error:
+            emit(type="result", seq=seq, ok=False, error=f"{type(error).__name__}: {error}")
+            raise
+        if code >> 5 != 2:
+            emit(type="result", seq=seq, ok=False, error=f"refused with {code >> 5}.{code & 31:02d}")
+            return
+        self.apply(href, message["body"])
+        emit(type="result", seq=seq, ok=True)
+
+    def fail_queued_writes(self):
+        while True:
+            try:
+                message = self.writes.get_nowait()
+            except queue.Empty:
+                return
+            if message is not None:
+                emit(type="result", seq=message["seq"], ok=False, error="offline")
+
+
+def main():
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    acs = {}
+    try:
+        for line in sys.stdin:
+            message = json.loads(line)
+            if message["type"] == "config":
+                auth = CertificateAuth.from_files(message["certificate"], message["key"])
+                for device in message["devices"]:
+                    ac = acs[device["id"]] = Ac(device["id"], device["host"], auth)
+                    ac.start()
+            elif message["type"] == "write":
+                acs[message["id"]].submit(message)
+    finally:
+        for ac in acs.values():
+            ac.stop()
+        for ac in acs.values():
+            ac.join(timeout=5)
+
+
+if __name__ == "__main__":
+    main()

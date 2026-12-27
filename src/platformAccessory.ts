@@ -1,7 +1,7 @@
-import { Service, PlatformAccessory, CharacteristicValue } from 'homebridge';
+import { Characteristic, Service, PlatformAccessory, CharacteristicValue } from 'homebridge';
 
 import { HomebridgePlatform } from './platform';
-import {SmartThingsClient, ComponentStatus, Command} from '@smartthings/core-sdk';
+import { AcBackend } from './acBackend';
 
 enum AirConditionerMode {
   Auto = 'auto',
@@ -28,8 +28,8 @@ enum AirConditionerOptionalMode {
 }
 
 // OCF display-light option strings, sent via the `execute` capability.
-// Atencao: a nomenclatura da Samsung esta invertida — 'Light_Off' ACENDE o display
-// e 'Light_On' APAGA-o (confirmado no aparelho).
+// Careful: Samsung names it backwards. 'Light_Off' turns the display ON and 'Light_On'
+// turns it OFF (confirmed on the unit).
 enum DisplayLight {
   On = 'Light_Off',
   Off = 'Light_On'
@@ -52,20 +52,24 @@ enum OscillationMode {
   Horizontal = 'horizontal'
 }
 
+type CharacteristicName =
+  'TemperatureDisplayUnits' | 'CurrentHeatingCoolingState' | 'TargetHeatingCoolingState' | 'CurrentTemperature' |
+  'TargetTemperature' | 'CurrentRelativeHumidity' | 'On' | 'Active' | 'CurrentFanState' | 'TargetFanState' |
+  'RotationSpeed' | 'SwingMode';
+type Getter = () => CharacteristicValue | Promise<CharacteristicValue>;
+
 export class AirConditionerPlatformAccessory {
   private service: Service;
 
   private temperatureUnit: TemperatureUnit = TemperatureUnit.Celsius;
 
-  // O display nao expoe leitura de estado nestes ACs (a capability samsungce.airConditionerLighting
-  // nao existe e o execute.data volta null). Mantemos um estado otimista: assume-se aceso e
-  // atualiza-se com o ultimo comando enviado.
+  // Over SmartThings these ACs do not report the display (samsungce.airConditionerLighting is
+  // missing and execute.data comes back null), so remember the last command and assume it starts lit.
   private displayOn = true;
 
-  // Cache curto do status partilhado por todas as caracteristicas, para nao disparar N chamadas
-  // a API de cada vez que o HomeKit atualiza o mosaico.
-  private statusCache: { data: ComponentStatus; ts: number } | null = null;
-  private readonly STATUS_CACHE_MS = 2500;
+  // Characteristics to push to HomeKit when the AC changes on its own.
+  private readonly liveCharacteristics: { characteristic: Characteristic; getter: Getter }[] = [];
+  private refreshTimer: NodeJS.Timeout | null = null;
 
   private readonly deviceId: string;
 
@@ -76,23 +80,13 @@ export class AirConditionerPlatformAccessory {
       'thermostatCoolingSetpoint',
     ];
 
-  protected name: string;
-  protected commandURL: string;
-  protected statusURL: string;
-  protected healthURL: string;
-
   constructor(
     private readonly platform: HomebridgePlatform,
     private readonly accessory: PlatformAccessory,
-    private readonly capabilities: string[],
-    protected readonly client: SmartThingsClient,
+    private readonly backend: AcBackend,
   ) {
 
-    this.name = accessory.context.device.label;
     this.deviceId = accessory.context.device.deviceId;
-    this.commandURL = this.platform.config.BaseURL + '/devices/' + this.deviceId + '/commands';
-    this.statusURL = this.platform.config.BaseURL + '/devices/' + this.deviceId + '/status';
-    this.healthURL = this.platform.config.BaseURL + '/devices/' + this.deviceId + '/health';
 
     this.accessory.getService(this.platform.Service.AccessoryInformation)!
       .setCharacteristic(this.platform.Characteristic.Manufacturer, 'Samsung')
@@ -106,26 +100,17 @@ export class AirConditionerPlatformAccessory {
     this.nameService(this.service, accessory.context.device.label);
     this.service.setPrimaryService(true);
 
-    this.service.getCharacteristic(this.platform.Characteristic.TemperatureDisplayUnits)
-      .onGet(this.handleTemperatureDisplayUnitsGet.bind(this));
-
-    this.service.getCharacteristic(this.platform.Characteristic.CurrentHeatingCoolingState)
-      .onGet(this.handleCurrentHeatingCoolingStateGet.bind(this));
-
-    this.service.getCharacteristic(this.platform.Characteristic.TargetHeatingCoolingState)
-      .onGet(this.handleTargetHeatingCoolingStateGet.bind(this))
+    this.live(this.service, 'TemperatureDisplayUnits', this.handleTemperatureDisplayUnitsGet.bind(this));
+    this.live(this.service, 'CurrentHeatingCoolingState', this.handleCurrentHeatingCoolingStateGet.bind(this));
+    this.live(this.service, 'TargetHeatingCoolingState', this.handleTargetHeatingCoolingStateGet.bind(this))
       .onSet(this.handleTargetHeatingCoolingStateSet.bind(this));
 
-    this.service.getCharacteristic(this.platform.Characteristic.CurrentTemperature)
-      .onGet(this.handleCurrentTemperatureGet.bind(this));
-
-    this.service.getCharacteristic(this.platform.Characteristic.TargetTemperature)
-      .onGet(this.handleTargetTemperatureGet.bind(this))
+    this.live(this.service, 'CurrentTemperature', this.handleCurrentTemperatureGet.bind(this));
+    this.live(this.service, 'TargetTemperature', this.handleTargetTemperatureGet.bind(this))
       .onSet(this.handleTargetTemperatureSet.bind(this));
 
-    // Humidade: caracteristica opcional do proprio Thermostat, sempre exposta.
-    this.service.getCharacteristic(this.platform.Characteristic.CurrentRelativeHumidity)
-      .onGet(this.handleCurrentRelativeHumidityGet.bind(this));
+    // Humidity is an optional characteristic of the Thermostat itself, always exposed.
+    this.live(this.service, 'CurrentRelativeHumidity', this.handleCurrentRelativeHumidityGet.bind(this));
 
     this.setupWindFreeSwitch();
     this.setupQuietSwitch();
@@ -133,9 +118,37 @@ export class AirConditionerPlatformAccessory {
     this.setupFanService();
     this.setupSwingDirectionSwitches();
     this.setupAutoCleanSwitch();
-    // O progresso da auto-limpeza passou para um acessorio separado (tile proprio);
-    // limpar o servico antigo caso tenha ficado em cache neste acessorio.
+    // Older versions had an auto-clean progress service; drop it if it is still in the cache.
     this.removeServiceByName('Auto Clean Progress');
+
+    this.backend.onChange?.(() => this.scheduleRefresh());
+  }
+
+  // ─── Live updates ────────────────────────────────────────────────────────────
+
+  private live(service: Service, name: CharacteristicName, getter: Getter): Characteristic {
+    const characteristic = service.getCharacteristic(this.platform.Characteristic[name]);
+    this.liveCharacteristics.push({ characteristic, getter });
+    return characteristic.onGet(getter);
+  }
+
+  // One change on the AC usually arrives as several messages.
+  private scheduleRefresh(): void {
+    this.refreshTimer ??= setTimeout(() => {
+      this.refreshTimer = null;
+      this.refresh();
+    }, 200);
+  }
+
+  private async refresh(): Promise<void> {
+    for (const { characteristic, getter } of this.liveCharacteristics) {
+      try {
+        characteristic.updateValue(await getter());
+      } catch (error) {
+        // Marks the tile as "No Response" until the AC is back.
+        characteristic.updateValue(error as Error);
+      }
+    }
   }
 
   // ─── Setup dos servicos opcionais (add/remove conforme config) ───────────────
@@ -151,8 +164,7 @@ export class AirConditionerPlatformAccessory {
 
       this.nameService(windFreeSwitchService, 'WindFree');
 
-      windFreeSwitchService.getCharacteristic(this.platform.Characteristic.On)
-        .onGet(this.handleWindFreeSwitchGet.bind(this))
+      this.live(windFreeSwitchService, 'On', this.handleWindFreeSwitchGet.bind(this))
         .onSet(this.handleWindFreeSwitchSet.bind(this));
     } else {
       this.removeServiceByName('WindFree');
@@ -167,8 +179,7 @@ export class AirConditionerPlatformAccessory {
 
       this.nameService(quietSwitchService, 'Quiet');
 
-      quietSwitchService.getCharacteristic(this.platform.Characteristic.On)
-        .onGet(this.handleQuietSwitchGet.bind(this))
+      this.live(quietSwitchService, 'On', this.handleQuietSwitchGet.bind(this))
         .onSet(this.handleQuietSwitchSet.bind(this));
     } else {
       this.removeServiceByName('Quiet');
@@ -186,8 +197,7 @@ export class AirConditionerPlatformAccessory {
 
       this.nameService(displaySwitchService, 'Display');
 
-      displaySwitchService.getCharacteristic(this.platform.Characteristic.On)
-        .onGet(this.handleDisplaySwitchGet.bind(this))
+      this.live(displaySwitchService, 'On', this.handleDisplaySwitchGet.bind(this))
         .onSet(this.handleDisplaySwitchSet.bind(this));
     } else {
       this.removeServiceByName('Display');
@@ -211,24 +221,18 @@ export class AirConditionerPlatformAccessory {
 
     this.nameService(fanService, 'Fan');
 
-    fanService.getCharacteristic(this.platform.Characteristic.Active)
-      .onGet(this.handleFanActiveGet.bind(this))
+    this.live(fanService, 'Active', this.handleFanActiveGet.bind(this))
       .onSet(this.handleFanActiveSet.bind(this));
 
-    fanService.getCharacteristic(this.platform.Characteristic.CurrentFanState)
-      .onGet(this.handleCurrentFanStateGet.bind(this));
-
-    fanService.getCharacteristic(this.platform.Characteristic.TargetFanState)
-      .onGet(this.handleTargetFanStateGet.bind(this))
+    this.live(fanService, 'CurrentFanState', this.handleCurrentFanStateGet.bind(this));
+    this.live(fanService, 'TargetFanState', this.handleTargetFanStateGet.bind(this))
       .onSet(this.handleTargetFanStateSet.bind(this));
 
-    fanService.getCharacteristic(this.platform.Characteristic.RotationSpeed)
+    this.live(fanService, 'RotationSpeed', this.handleRotationSpeedGet.bind(this))
       .setProps({ minValue: 0, maxValue: 100, minStep: 25 })
-      .onGet(this.handleRotationSpeedGet.bind(this))
       .onSet(this.handleRotationSpeedSet.bind(this));
 
-    fanService.getCharacteristic(this.platform.Characteristic.SwingMode)
-      .onGet(this.handleSwingModeGet.bind(this))
+    this.live(fanService, 'SwingMode', this.handleSwingModeGet.bind(this))
       .onSet(this.handleSwingModeSet.bind(this));
   }
 
@@ -253,8 +257,7 @@ export class AirConditionerPlatformAccessory {
 
     this.nameService(service, name);
 
-    service.getCharacteristic(this.platform.Characteristic.On)
-      .onGet(async () => (await this.getOscillationMode()) === mode)
+    this.live(service, 'On', async () => (await this.getOscillationMode()) === mode)
       .onSet(async (value) => {
         await this.setOscillationMode(value ? mode : OscillationMode.Fixed);
       });
@@ -270,8 +273,7 @@ export class AirConditionerPlatformAccessory {
 
       this.nameService(service, 'Auto Clean');
 
-      service.getCharacteristic(this.platform.Characteristic.On)
-        .onGet(this.handleAutoCleanGet.bind(this))
+      this.live(service, 'On', this.handleAutoCleanGet.bind(this))
         .onSet(this.handleAutoCleanSet.bind(this));
     } else {
       this.removeServiceByName('Auto Clean');
@@ -325,11 +327,11 @@ export class AirConditionerPlatformAccessory {
       return;
     }
 
-    await this.runCommand({
+    await this.backend.execute([{
       capability: 'custom.airConditionerOptionalMode',
       command: 'setAcOptionalMode',
       arguments: value ? [AirConditionerOptionalMode.WindFree] : [AirConditionerOptionalMode.Off],
-    }, 'WindFreeSwitch');
+    }]);
   }
 
   // ─── Quiet ───────────────────────────────────────────────────────────────────
@@ -342,36 +344,34 @@ export class AirConditionerPlatformAccessory {
 
   private async handleQuietSwitchSet(value: CharacteristicValue) {
     this.platform.log.debug('Triggered SET QuietSwitch:', value);
-    await this.runCommand({
+    await this.backend.execute([{
       capability: 'custom.airConditionerOptionalMode',
       command: 'setAcOptionalMode',
       arguments: value ? [AirConditionerOptionalMode.Quiet] : [AirConditionerOptionalMode.Off],
-    }, 'QuietSwitch');
+    }]);
   }
 
-  // ─── Display (otimista) ────────────────────────────────────────────────────────
+  // ─── Display ────────────────────────────────────────────────────────
 
-  private handleDisplaySwitchGet(): CharacteristicValue {
-    this.platform.log.debug('Triggered GET DisplaySwitch (optimistic):', this.displayOn);
-    // Estes ACs nao reportam o estado do display; devolvemos o ultimo estado conhecido.
-    return this.displayOn;
+  private async handleDisplaySwitchGet(): Promise<CharacteristicValue> {
+    this.platform.log.debug('Triggered GET DisplaySwitch');
+    const deviceStatus = await this.getDeviceStatus();
+    const lighting = deviceStatus['samsungce.airConditionerLighting']?.lighting?.value;
+    return lighting === undefined ? this.displayOn : lighting === SwitchState.On;
   }
 
   private async handleDisplaySwitchSet(value: CharacteristicValue) {
     this.platform.log.debug('Triggered SET DisplaySwitch:', value);
 
     const on = value as boolean;
-    const response = await this.runCommand({
+    await this.backend.execute([{
       capability: 'execute',
       command: 'execute',
       arguments: ['mode/vs/0', {
         'x.com.samsung.da.options': [on ? DisplayLight.On : DisplayLight.Off],
       }],
-    }, 'DisplaySwitch');
-
-    if (response?.results.length) {
-      this.displayOn = on;
-    }
+    }]);
+    this.displayOn = on;
   }
 
   // ─── Temperatura / modo (Thermostat) ───────────────────────────────────────────
@@ -471,12 +471,7 @@ export class AirConditionerPlatformAccessory {
       },
     ];
 
-    const response = await this.client.devices.executeCommands(this.deviceId, commands);
-    this.statusCache = null;
-
-    if (!response.results.length) {
-      this.platform.log.error('Failed to set TargetHeatingCoolingState');
-    }
+    await this.backend.execute(commands);
   }
 
   private async handleCurrentTemperatureGet(): Promise<CharacteristicValue> {
@@ -500,11 +495,11 @@ export class AirConditionerPlatformAccessory {
   private async handleTargetTemperatureSet(value: CharacteristicValue) {
     this.platform.log.debug('Triggered SET TargetTemperature:', value);
 
-    await this.runCommand({
+    await this.backend.execute([{
       capability: 'thermostatCoolingSetpoint',
       command: 'setCoolingSetpoint',
       arguments: [value as number],
-    }, 'TargetTemperature');
+    }]);
   }
 
   // ─── Humidade ──────────────────────────────────────────────────────────────────
@@ -529,10 +524,10 @@ export class AirConditionerPlatformAccessory {
   private async handleFanActiveSet(value: CharacteristicValue) {
     this.platform.log.debug('Triggered SET Fan Active:', value);
     const on = value === this.platform.Characteristic.Active.ACTIVE;
-    await this.runCommand({
+    await this.backend.execute([{
       capability: 'switch',
       command: on ? SwitchState.On : SwitchState.Off,
-    }, 'Fan Active');
+    }]);
   }
 
   private async handleCurrentFanStateGet(): Promise<CharacteristicValue> {
@@ -573,7 +568,7 @@ export class AirConditionerPlatformAccessory {
     const percent = value as number;
     if (percent <= 0) {
       // Slider a zero: desligar o AC.
-      await this.runCommand({ capability: 'switch', command: SwitchState.Off }, 'RotationSpeed(off)');
+      await this.backend.execute([{ capability: 'switch', command: SwitchState.Off }]);
       return;
     }
     await this.setFanMode(this.percentToFanMode(percent));
@@ -609,11 +604,11 @@ export class AirConditionerPlatformAccessory {
   }
 
   private async setFanMode(mode: FanMode) {
-    await this.runCommand({
+    await this.backend.execute([{
       capability: 'airConditionerFanMode',
       command: 'setFanMode',
       arguments: [mode],
-    }, 'FanMode');
+    }]);
   }
 
   // ─── Oscilacao (swing) ──────────────────────────────────────────────────────────
@@ -636,11 +631,11 @@ export class AirConditionerPlatformAccessory {
   }
 
   private async setOscillationMode(mode: OscillationMode) {
-    await this.runCommand({
+    await this.backend.execute([{
       capability: 'fanOscillationMode',
       command: 'setFanOscillationMode',
       arguments: [mode],
-    }, 'FanOscillationMode');
+    }]);
   }
 
   // ─── Auto-limpeza ────────────────────────────────────────────────────────────────
@@ -653,44 +648,14 @@ export class AirConditionerPlatformAccessory {
 
   private async handleAutoCleanSet(value: CharacteristicValue) {
     this.platform.log.debug('Triggered SET Auto Clean:', value);
-    await this.runCommand({
+    await this.backend.execute([{
       capability: 'custom.autoCleaningMode',
       command: 'setAutoCleaningMode',
       arguments: [value ? SwitchState.On : SwitchState.Off],
-    }, 'AutoClean');
+    }]);
   }
 
-  // ─── Infra: status com cache + envio de comandos ────────────────────────────────
-
-  private async runCommand(
-    command: Command,
-    label: string,
-  ) {
-    const response = await this.client.devices.executeCommand(this.deviceId, command);
-    // Invalida o cache para a proxima leitura refletir a alteracao.
-    this.statusCache = null;
-
-    if (!response.results.length) {
-      this.platform.log.error(`Failed to set ${label}`);
-    }
-    return response;
-  }
-
-  private async getDeviceStatus() {
-    const now = Date.now();
-    if (this.statusCache && now - this.statusCache.ts < this.STATUS_CACHE_MS) {
-      return this.statusCache.data;
-    }
-
-    this.platform.log.debug('Triggered GET DeviceStatus');
-    const data = await this.client.devices.getStatus(this.deviceId);
-
-    if (!data.components?.main) {
-      this.platform.log.error('Failed to get device status');
-      throw new Error('Failed to get device status');
-    }
-
-    this.statusCache = { data: data.components.main, ts: now };
-    return this.statusCache.data;
+  private getDeviceStatus() {
+    return this.backend.getStatus();
   }
 }

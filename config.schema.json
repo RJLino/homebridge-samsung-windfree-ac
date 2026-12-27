@@ -11,6 +11,64 @@
         "required": true,
         "default": "Samsung WindFree AC"
       },
+      "controlMethod": {
+        "title": "Control method",
+        "type": "string",
+        "required": true,
+        "default": "smartthings",
+        "oneOf": [
+          { "title": "SmartThings API (needs a paid Samsung developer plan)", "enum": ["smartthings"] },
+          { "title": "Local network", "enum": ["local"] }
+        ]
+      },
+      "localPython": {
+        "title": "Python with smartthings-local installed",
+        "type": "string",
+        "description": "Full path of the interpreter. Install local/requirements.txt in its environment.",
+        "condition": {
+          "functionBody": "return model.controlMethod === \"local\";"
+        }
+      },
+      "localCertificate": {
+        "title": "Client certificate chain (PEM file)",
+        "type": "string",
+        "condition": {
+          "functionBody": "return model.controlMethod === \"local\";"
+        }
+      },
+      "localKey": {
+        "title": "Client private key (PEM file)",
+        "type": "string",
+        "condition": {
+          "functionBody": "return model.controlMethod === \"local\";"
+        }
+      },
+      "localDevices": {
+        "title": "Air conditioners",
+        "type": "array",
+        "condition": {
+          "functionBody": "return model.controlMethod === \"local\";"
+        },
+        "items": {
+          "type": "object",
+          "properties": {
+            "name": { "title": "Name", "type": "string", "required": true },
+            "deviceId": {
+              "title": "SmartThings device ID",
+              "type": "string",
+              "required": true,
+              "description": "HomeKit identifies the AC by it. It is also the \"di\" the AC answers on /oic/d."
+            },
+            "host": { "title": "IP address", "type": "string", "format": "ipv4", "required": true },
+            "enabled": {
+              "title": "Connect to this AC",
+              "type": "boolean",
+              "default": true,
+              "description": "When off, the AC stays in HomeKit as No Response."
+            }
+          }
+        }
+      },
       "BaseURL": {
         "title": "Base URL",
         "type": "string",
