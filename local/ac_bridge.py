@@ -210,11 +210,18 @@ class Ac(threading.Thread):
         except Exception as error:
             emit(type="result", seq=seq, ok=False, error=f"{type(error).__name__}: {error}")
             raise
-        if code >> 5 != 2:
+        if code >> 5 != 2 and not self.already(session, href, message["body"]):
             emit(type="result", seq=seq, ok=False, error=f"refused with {code >> 5}.{code & 31:02d}")
             return
         self.apply(href, message["body"])
         emit(type="result", seq=seq, ok=True)
+
+    def already(self, session, href, body):
+        """These ACs refuse a write that changes nothing, such as the mode they are already in."""
+        self.read(session, href)
+        with self.state_lock:
+            state = self.state.get(href, {})
+            return merge(state, body) == state
 
     def fail_queued_writes(self):
         while True:
