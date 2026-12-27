@@ -28,6 +28,10 @@ const RESTART_MIN_MS = 5_000;
 const RESTART_MAX_MS = 5 * 60_000;
 // HomeKit gives up on a write after about 10 s.
 const WRITE_TIMEOUT_MS = 9_500;
+// Sent back to back, WindFree off, the temperature and WindFree on left the old temperature; with
+// this pause between them the new one stays (tested on the office AC, 2026-12-27).
+const OPTIONAL_MODE_SETTLE_MS = 2_000;
+const PAUSE = 'pause';
 
 class WriteError extends Error {
   // refused: the AC answered, and said no.
@@ -208,6 +212,10 @@ export class LocalBackend implements AcBackend {
       throw this.noResponse();
     }
     for (const command of this.expand(commands)) {
+      if (command === PAUSE) {
+        await new Promise(resolve => setTimeout(resolve, OPTIONAL_MODE_SETTLE_MS));
+        continue;
+      }
       try {
         await this.bridge.write(this.device.deviceId, toWrite(command));
       } catch (error) {
@@ -220,8 +228,8 @@ export class LocalBackend implements AcBackend {
   }
 
   // While WindFree is on the AC accepts a new temperature but keeps the old one, so lift the
-  // optional mode around the change.
-  private expand(commands: Command[]): Command[] {
+  // optional mode around the change, giving the AC time between the steps.
+  private expand(commands: Command[]): (Command | typeof PAUSE)[] {
     const optionalMode = toStatus(this.resources)['custom.airConditionerOptionalMode'].acOptionalMode.value;
     const setOptionalMode = (mode: unknown): Command => ({
       capability: 'custom.airConditionerOptionalMode',
@@ -230,7 +238,7 @@ export class LocalBackend implements AcBackend {
     });
     return commands.flatMap(command =>
       command.capability === 'thermostatCoolingSetpoint' && optionalMode && optionalMode !== 'off'
-        ? [setOptionalMode('off'), command, setOptionalMode(optionalMode)]
+        ? [setOptionalMode('off'), PAUSE, command, PAUSE, setOptionalMode(optionalMode)]
         : [command]);
   }
 
