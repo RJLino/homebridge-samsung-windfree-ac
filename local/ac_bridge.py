@@ -98,6 +98,7 @@ class Ac(threading.Thread):
         self.host = host
         self.auth = auth
         self.online = None
+        self.port = None
         self.serving = False
         self.cancel = ConnectCancellation()
         self.stopping = threading.Event()
@@ -185,10 +186,12 @@ class Ac(threading.Thread):
         self.fail_queued_writes()
 
     def connect(self):
-        found = discover_ocf_secure_ports(self.host, timeout=4.0)
-        ports = list(getattr(found, "ports", None) or (found[0] if isinstance(found, tuple) else []))
+        if self.port is None:
+            found = discover_ocf_secure_ports(self.host, timeout=4.0)
+            ports = list(getattr(found, "ports", None) or (found[0] if isinstance(found, tuple) else []))
+            self.port = int(ports[0]) if ports else DEFAULT_PORT
         session = DtlsCoapSession(
-            self.host, int(ports[0]) if ports else DEFAULT_PORT, auth=self.auth,
+            self.host, self.port, auth=self.auth,
             on_notification=self.on_notification, rate_limit_rps=RATE_LIMIT_RPS,
             local_port=LOCAL_PORT_BASE + int(self.host.rsplit(".", 1)[1]))
         try:
@@ -196,6 +199,8 @@ class Ac(threading.Thread):
             session.start_reader()
         except BaseException:
             session.abort()
+            # The port may have changed: look it up again next time.
+            self.port = None
             raise
         return session
 
@@ -208,8 +213,17 @@ class Ac(threading.Thread):
 
     def serve(self, session):
         in_use = self.busy()
+        # Commands first: reading and subscribing to everything takes seconds.
         if self.unanswered:
             message, self.unanswered = self.unanswered, None
+            self.write(session, message)
+        while True:
+            try:
+                message = self.writes.get_nowait()
+            except queue.Empty:
+                break
+            if message is None:
+                return
             self.write(session, message)
         hrefs = [href for href in HREFS if self.read(session, href)]
         if "/power/vs/0" not in hrefs:
