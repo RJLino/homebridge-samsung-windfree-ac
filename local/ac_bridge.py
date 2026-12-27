@@ -10,6 +10,10 @@ On stdout:
 
 An AC serves a single local client, so this process is the only one that may
 talk to them. It exits when stdin closes, which frees them if the plugin dies.
+
+Connections are made on demand: a write opens one and keeps it while the AC is
+in use, and a short refresh reads the state now and then. A session held open
+all the time made an office AC drop off SmartThings (2026-12-27).
 """
 import json
 import queue
@@ -51,14 +55,18 @@ REQUEST_TIMEOUT_S = 4.0
 WRITE_DEADLINE_S = 9.0
 REFUSED_RETRY_S = 1.0
 RATE_LIMIT_RPS = 3.0
-# Changes arrive by OBSERVE. The slow one-resource-at-a-time poll proves the
-# link is alive and covers the pushes the AC skips while its cloud link is down.
+# While a session is open, changes arrive by OBSERVE. The slow one-resource-at-a-
+# time poll proves the link is alive and covers the pushes the AC skips.
 # Never poll /device/0: reading it in a loop has crashed the Wi-Fi of some ACs.
 POLL_INTERVAL_S = 10.0
 SETTLE_S = 2.0
 RECONNECT_S = 0.5
+# A session stays open this long after the last write, so a run of presses is instant.
+IDLE_S = 300.0
+# Without writes, connect this often to read the state, then close at once.
+REFRESH_INTERVAL_S = 600.0
 RETRY_MIN_S = 5.0
-RETRY_MAX_S = 60.0
+RETRY_MAX_S = 600.0
 
 _stdout_lock = threading.Lock()
 
@@ -93,6 +101,7 @@ class Ac(threading.Thread):
         self.serving = False
         self.cancel = ConnectCancellation()
         self.stopping = threading.Event()
+        self.wanted = threading.Event()
         self.writes = queue.Queue()
         self.unanswered = None
         self.state = {}
@@ -101,14 +110,16 @@ class Ac(threading.Thread):
     def stop(self):
         self.stopping.set()
         self.cancel.set()
+        self.wanted.set()
         self.writes.put(None)
 
     def submit(self, message):
-        if not self.online:
-            emit(type="result", seq=message["seq"], ok=False, error="offline")
-            return
         message["deadline"] = time.monotonic() + WRITE_DEADLINE_S
         self.writes.put(message)
+        self.wanted.set()
+
+    def busy(self):
+        return bool(self.unanswered) or not self.writes.empty()
 
     def apply(self, href, rep):
         if not isinstance(rep, dict):
@@ -134,7 +145,13 @@ class Ac(threading.Thread):
 
     def run(self):
         delay = RETRY_MIN_S
+        refresh_at = 0.0
+        retried = False
         while not self.stopping.is_set():
+            self.wanted.wait(max(0.0, refresh_at - time.monotonic()))
+            if self.stopping.is_set():
+                break
+            self.wanted.clear()
             self.serving = False
             try:
                 session = self.connect()
@@ -142,19 +159,28 @@ class Ac(threading.Thread):
                     self.serve(session)
                 finally:
                     session.close()
+                delay = RETRY_MIN_S
+                retried = False
+                refresh_at = time.monotonic() + REFRESH_INTERVAL_S
             except Exception as error:
                 if self.stopping.is_set():
                     break
                 reason = f"{type(error).__name__}: {error}"
                 print(f"{self.host}: {reason}", file=sys.stderr, flush=True)
-                if self.serving:
-                    # Try once more before telling HomeKit that the AC is gone.
-                    delay = RETRY_MIN_S
-                    self.stopping.wait(RECONNECT_S)
+                if self.serving and not self.busy():
+                    # Dropped while idle: the next write or refresh connects again.
+                    refresh_at = time.monotonic() + REFRESH_INTERVAL_S
                     continue
+                if (self.serving or self.busy()) and not retried:
+                    # Try once more before telling HomeKit that the AC is gone.
+                    retried = True
+                    self.stopping.wait(RECONNECT_S)
+                    self.wanted.set()
+                    continue
+                retried = False
                 self.set_online(False, reason)
                 self.fail_queued_writes()
-                self.stopping.wait(delay)
+                refresh_at = time.monotonic() + delay
                 delay = min(delay * 2, RETRY_MAX_S)
         self.fail_queued_writes()
 
@@ -181,22 +207,30 @@ class Ac(threading.Thread):
         return False
 
     def serve(self, session):
+        in_use = self.busy()
         if self.unanswered:
             message, self.unanswered = self.unanswered, None
             self.write(session, message)
         hrefs = [href for href in HREFS if self.read(session, href)]
         if "/power/vs/0" not in hrefs:
             raise RuntimeError("the AC did not report its power state")
-        for href in hrefs:
-            session.subscribe(segments(href))
         self.serving = True
         self.set_online(True)
+        if not in_use and not self.busy():
+            # Only a refresh: close straight away.
+            return
+        for href in hrefs:
+            session.subscribe(segments(href))
 
         turn = 0
         written = set()
         refresh_at = None
+        idle_at = time.monotonic() + IDLE_S
         while not self.stopping.is_set():
-            wait = POLL_INTERVAL_S if refresh_at is None else max(0.0, refresh_at - time.monotonic())
+            now = time.monotonic()
+            if refresh_at is None and now >= idle_at:
+                return
+            wait = min(POLL_INTERVAL_S, idle_at - now) if refresh_at is None else max(0.0, refresh_at - now)
             try:
                 message = self.writes.get(timeout=wait)
             except queue.Empty:
@@ -209,6 +243,7 @@ class Ac(threading.Thread):
                 # written to, and it can quietly keep the old value.
                 written.update((message["href"], OPTIONAL_MODE))
                 refresh_at = time.monotonic() + SETTLE_S
+                idle_at = time.monotonic() + IDLE_S
             elif refresh_at is not None:
                 refresh_at = None
                 for href in written.intersection(hrefs):

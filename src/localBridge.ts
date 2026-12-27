@@ -188,7 +188,8 @@ export class LocalBackend implements AcBackend {
     this.listener?.();
   }
 
-  // Never answers with a remembered state: without a live link HomeKit shows "No Response".
+  // The bridge connects only on demand, so this is the state from the last session; after a
+  // failed connection HomeKit shows "No Response".
   async getStatus(): Promise<ComponentStatus> {
     if (!this.online) {
       throw this.noResponse();
@@ -207,10 +208,8 @@ export class LocalBackend implements AcBackend {
     return this.queue;
   }
 
+  // Tried even when the last refresh failed: a write is what makes the bridge connect.
   private async run(commands: Command[]): Promise<void> {
-    if (!this.online) {
-      throw this.noResponse();
-    }
     for (const command of this.expand(commands)) {
       if (command === PAUSE) {
         await new Promise(resolve => setTimeout(resolve, OPTIONAL_MODE_SETTLE_MS));
